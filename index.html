@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turnos Burger King</title>
+<style>
+  :root{--bg:#f6f5f2;--card:#fff;--tx:#161616;--mut:#75726c;--line:#e7e4de;--ac:#e8590c;--yo:#fff1e8}
+  @media (prefers-color-scheme:dark){:root{--bg:#0e0e0f;--card:#19191b;--tx:#f3f2ef;--mut:#98958f;--line:#2a2a2d;--yo:#2c1b11}}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,Roboto,sans-serif;max-width:440px;margin:0 auto;padding:32px 20px;background:var(--bg);color:var(--tx)}
+  header small{display:block;color:var(--mut);letter-spacing:.12em;text-transform:uppercase;font-size:.72rem}
+  h1{font-size:1.7rem;font-weight:650;margin:4px 0 20px}
+  #estado{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;font-size:1.1rem;line-height:1.45;margin:0 0 14px}
+  input,button{width:100%;font:inherit;font-size:1.05rem;padding:16px;margin:0 0 10px;border-radius:14px}
+  input{background:var(--card);color:var(--tx);border:1px solid var(--line)}
+  button{background:var(--ac);color:#fff;border:0;font-weight:600}
+  button:active{transform:scale(.98)}
+  button:disabled{opacity:.5}
+  #salir{background:transparent;color:var(--tx);border:1px solid var(--line)}
+  ol{list-style:none;padding:0;margin:18px 0 0;counter-reset:t}
+  li{counter-increment:t;display:flex;align-items:center;gap:14px;padding:14px 4px;border-bottom:1px solid var(--line)}
+  li::before{content:counter(t);width:32px;height:32px;flex:none;border-radius:50%;border:1px solid var(--line);display:grid;place-items:center;font-size:.9rem;color:var(--mut)}
+  li.yo{background:var(--yo);border-radius:14px;border-color:transparent;padding:14px 10px;font-weight:600}
+  li.yo::before{background:var(--ac);border-color:var(--ac);color:#fff}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<header><small>Burger King · Gran Vía</small><h1>Turnos</h1></header>
+<p id="estado">Cargando…</p>
+<div id="registro" hidden>
+  <input id="nombre" maxlength="30" placeholder="Tu nombre">
+  <button id="guardar">Guardar mi nombre</button>
+</div>
+<button id="apuntar" hidden>Llegué</button>
+<button id="salir" hidden>Recogido · salir de la lista</button>
+<ol id="lista"></ol>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
+import { getFirestore, collection, doc, getDocFromServer, setDoc, updateDoc, deleteDoc, onSnapshot, query, orderBy, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+
+// Ajustes del local
+const LOCAL = { lat: 42.464068, lng: -2.451059 };
+const RADIO = 30;          // metros
+const CONFIRMAR_MIN = 20;  // cada cuánto hay que confirmar que sigues allí
+const GRACIA_MIN = 5;      // minutos extra antes de perder el puesto
+const RADIO_SALIDA = 50;   // metros: más lejos cuenta como que te fuiste
+const MARGEN_MIN = 2;      // minutos fuera antes de perder el puesto
+
+const app = initializeApp({
+  apiKey: "AIzaSyAWFtv2FR0Zvlhif845B2S9lL4D8-J_Q-E",
+  authDomain: "turno-bk.firebaseapp.com",
+  projectId: "turno-bk",
+  storageBucket: "turno-bk.firebasestorage.app",
+  messagingSenderId: "482518176087",
+  appId: "1:482518176087:web:3258a23ffd58a28bf9ee12"
+});
+const db = getFirestore(app);
+const $ = id => document.getElementById(id);
+const decir = t => $("estado").textContent = t;
+let uid, turnos = [], fueraDesde = null, revisando = false;
+let vieneDelQR = new URLSearchParams(location.search).has("qr");
+
+const minutosDesde = t => t ? (Date.now() - t.toMillis()) / 60000 : 0;
+const vigente = d => minutosDesde(d.confirmado) < CONFIRMAR_MIN + GRACIA_MIN;
+
+function metros(a, b) {
+  const r = x => x * Math.PI / 180;
+  const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 +
+            Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+
+const posicion = () => new Promise((ok, mal) =>
+  navigator.geolocation.getCurrentPosition(ok, mal, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }));
+
+function pintar() {
+  const activos = turnos.filter(t => vigente(t));
+  $("lista").replaceChildren(...activos.map(t => {
+    const li = document.createElement("li");
+    const hora = t.llegada ? t.llegada.toDate().toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" }) : "…";
+    li.textContent = `${t.nombre} · ${hora}`;
+    if (t.id === uid) li.className = "yo";
+    return li;
+  }));
+  const puesto = activos.findIndex(t => t.id === uid);
+  const nombre = localStorage.getItem("nombre");
+  $("registro").hidden = !!nombre;
+  $("apuntar").hidden = !nombre || puesto >= 0;
+  $("salir").hidden = puesto < 0;
+  if (puesto >= 0) decir(fueraDesde ? `Te alejaste. Vuelve en ${MARGEN_MIN} min o perderás el puesto.`
+    : minutosDesde(activos[puesto].confirmado) >= CONFIRMAR_MIN ? "Confirma que sigues aquí: acércate a la puerta."
+    : (puesto === 0 ? "¡Te toca! Vas primero." : `Vas en el puesto ${puesto + 1}.`) +
+      ` Vuelve a abrir la página en ${Math.ceil(CONFIRMAR_MIN - minutosDesde(activos[puesto].confirmado))} min.`);
+}
+
+async function apuntar() {
+  $("apuntar").disabled = true;
+  try {
+    decir("Comprobando tu ubicación…");
+    const p = await posicion();
+    const d = metros(LOCAL, { lat: p.coords.latitude, lng: p.coords.longitude });
+    if (d > RADIO) return decir(`Estás a ${Math.round(d)} m. Acércate a la puerta y vuelve a intentar.`);
+    const ref = doc(db, "cola", uid);
+    const actual = await getDocFromServer(ref);
+    if (actual.exists() && vigente(actual.data())) return pintar(); // conserva tu puesto
+    await setDoc(ref, { nombre: localStorage.getItem("nombre"), llegada: serverTimestamp(), confirmado: serverTimestamp() });
+  } catch (e) {
+    decir(e.code === 1 ? "Permite la ubicación para poder apuntarte." : "No se pudo apuntar. Revisa internet y el GPS.");
+  } finally {
+    $("apuntar").disabled = false;
+  }
+}
+
+// Solo funciona con la página abierta y en pantalla
+async function vigilar() {
+  if (revisando || document.hidden) return;
+  const mio = turnos.find(t => t.id === uid && vigente(t));
+  if (!mio) { fueraDesde = null; return; }
+  revisando = true;
+  try {
+    const p = await posicion();
+    const d = metros(LOCAL, { lat: p.coords.latitude, lng: p.coords.longitude });
+    // se descuenta el error del GPS para no echar a nadie por una mala señal
+    if (d - p.coords.accuracy <= RADIO_SALIDA) {
+      fueraDesde = null;
+      // abrir la página estando en el local renueva la confirmación
+      if (d <= RADIO_SALIDA && minutosDesde(mio.confirmado) >= CONFIRMAR_MIN - 10)
+        await updateDoc(doc(db, "cola", uid), { confirmado: serverTimestamp() });
+    }
+    else if (!fueraDesde) fueraDesde = Date.now();
+    else if (Date.now() - fueraDesde >= MARGEN_MIN * 60e3) {
+      await deleteDoc(doc(db, "cola", uid));
+      fueraDesde = null;
+      decir("Perdiste el puesto por alejarte del local.");
+      return;
+    }
+    pintar();
+  } catch {
+    // sin GPS no se quita a nadie
+  } finally {
+    revisando = false;
+  }
+}
+
+function quitarMarcaQR() {
+  vieneDelQR = false;
+  history.replaceState(null, "", location.pathname); // así recargar no te vuelve a apuntar
+}
+
+$("guardar").onclick = async () => {
+  const n = $("nombre").value.trim();
+  if (!n) return;
+  localStorage.setItem("nombre", n);
+  pintar();
+  if (vieneDelQR) quitarMarcaQR();
+  await apuntar();
+};
+$("apuntar").onclick = apuntar;
+$("salir").onclick = async () => {
+  try { fueraDesde = null; await deleteDoc(doc(db, "cola", uid)); decir("Has salido de la lista."); }
+  catch { decir("No se pudo salir. Revisa internet."); }
+};
+
+try {
+  uid = (await signInAnonymously(getAuth(app))).user.uid;
+  decir("Escanea el QR del local o pulsa Llegué.");
+  onSnapshot(query(collection(db, "cola"), orderBy("llegada")),
+    s => { turnos = s.docs.map(x => ({ id: x.id, ...x.data({ serverTimestamps: "estimate" }) })); pintar(); vigilar(); },
+    () => decir("Sin acceso a la lista. Revisa las reglas de Firestore."));
+  pintar();
+  if (vieneDelQR && localStorage.getItem("nombre")) { quitarMarcaQR(); await apuntar(); }
+  setInterval(pintar, 60000);
+  setInterval(vigilar, 30000);
+  document.addEventListener("visibilitychange", vigilar);
+} catch {
+  decir("No se pudo conectar. Revisa que el acceso Anónimo esté activado.");
+}
+</script>
+</body>
+</html>
